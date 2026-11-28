@@ -21,6 +21,33 @@ class BaseModuleService:
     # 跨模块后置联动：{action: callable(self, entry_id, entry)}
     CROSS_SIDE_EFFECTS: dict[str, list] = {}
 
+    # 动作的起始状态约束：{action: (允许的起始状态, ...)}。
+    # 状态只能沿 STATUS_ORDER 向前流转，不能跳过中间的布设/确认环节。
+    ACTION_FROM_STATUSES: dict[str, tuple[str, ...]] = {}
+
+    def allowed_from(self, action: str) -> tuple[str, ...] | None:
+        """返回动作允许的起始状态；未配置时不做起始状态限制。"""
+        return self.ACTION_FROM_STATUSES.get(action)
+
+    def check_start_status(self, action: str, current: str) -> str | None:
+        """校验动作是否可在当前状态下发起，拒绝跳级和已结束的状态。"""
+        allowed = self.allowed_from(action)
+        if allowed is None or current in allowed:
+            return None
+        if current in self.NEGATIVE_FOR_STATUS and action not in self.NEGATIVE_ACTIONS:
+            return f"当前状态「{current}」已终止，不能执行「{action}」"
+        return f"当前状态「{current}」不能执行「{action}」，需先完成前置流转"
+
+    def execute_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+        """带请求上下文的动作入口。默认忽略上下文，由需要回执的模块覆写。"""
+        entry, message = self.run_action(entry_id, action)
+        return entry, message, None
+
     def list_entries(
         self,
         *,

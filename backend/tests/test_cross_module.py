@@ -639,3 +639,233 @@ def test_full_cross_module_chain():
     _samples("analysis_request")[0]["status"] = "已提交"
     entry, msg = analysis_svc.run_action(1, "批准分析")
     assert entry is not None, "样品已入库，应批准成功"
+
+# ============================================================
+# 站位开工入口回归：布设 -> 开工顺序、已跳过拒绝、回执与采样凭据
+# ============================================================
+def _approve_plan_and_calm_weather():
+    for r in _samples("cruise_plan"):
+        r["status"] = "已提交"
+    _samples("cruise_plan")[0]["status"] = "已批准"
+    for r in _samples("weather_obs"):
+        r["status"] = "已同步"
+
+
+def _add_station(sid: int, station_no: str, status: str, voyage: str = "") -> dict:
+    row = {
+        "id": sid, "站位编号": station_no, "经纬度坐标": "0,0", "水深数据": "100",
+        "采样类型": "水样", "计划作业时间": "2026-11-28", "实际作业时间": "",
+        "布设人": "", "航次编号": voyage, "备注说明": "",
+        "status": status, "pending": status == "待布设", "abnormal": False,
+    }
+    _samples("station_deploy").append(row)
+    return row
+
+
+def _add_sample(sid: int, station_no: str, sample_no: str, voyage: str = "") -> dict:
+    row = {
+        "id": sid, "采样站位": station_no, "采样深度": "10", "样品类型": "水样",
+        "样品编号": sample_no, "采样器型号": "Niskin", "采样人": "采样员",
+        "采样时间": "2026-11-28", "航次编号": voyage, "备注说明": "",
+        "status": "待采样", "pending": True, "abnormal": False,
+    }
+    _samples("sampling_record").append(row)
+    return row
+
+
+@pytest.mark.parametrize("status,expect_code", [
+    ("待布设", "STATION_NOT_DEPLOYED"),
+    ("已跳过", "STATION_SKIPPED"),
+])
+def test_start_work_rejects_unusable_station_status(status, expect_code):
+    """S17 处于待布设/已跳过时，开始作业必须被拒绝，不能绕过布设。"""
+    from app.services.station_deploy import StationDeployService
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    _add_station(101, "S17", status)
+
+    entry, msg, receipt = svc.execute_action(
+        101, "开始作业", {"request_id": f"WORK-{status}", "voyage": "甲航次"})
+    assert entry is None, f"{status} 站位不应能开工: {msg}"
+    assert receipt["code"] == expect_code
+    assert store.find("station_deploy", 101)["status"] == status, "拒绝时不能改状态"
+
+
+def test_start_work_requires_own_deployment_credential():
+    """合规已布设站位可开工，回执要指回本次确认。"""
+    from app.services.station_deploy import StationDeployService
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    row = _add_station(103, "S17", "待布设")
+    _, _, deployment = svc.execute_action(
+        103, "确认站位", {"request_id": "CONFIRM-S17", "voyage": "甲航次"})
+    assert deployment["accepted"]
+
+    entry, msg, work = svc.execute_action(
+        103, "开始作业", {"request_id": "WORK-S17", "voyage": "甲航次"})
+    assert entry is not None, msg
+    assert work["confirmation"]["receipt_id"] == row["deployment_receipt_id"]
+    assert work["confirmation_precedes_work"] is True
+    assert work["接续确认"] is True
+
+
+def test_same_station_number_in_two_voyages_is_isolated():
+    """甲航次的布设记录不能使乙航次开始作业。"""
+    from app.services.station_deploy import StationDeployService
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    jia = _add_station(201, "S18", "待布设", "甲航次")
+    yi = _add_station(202, "S18", "待布设", "乙航次")
+
+    svc.execute_action(201, "确认站位", {"request_id": "JIA-CONFIRM", "voyage": "甲航次"})
+    entry, msg, receipt = svc.execute_action(
+        202, "开始作业", {"request_id": "YI-WORK", "voyage": "乙航次"})
+    assert entry is None, f"乙航次不应借甲航次布设开工: {msg}"
+    assert yi["status"] == "待布设"
+
+    svc.execute_action(202, "确认站位", {"request_id": "YI-CONFIRM", "voyage": "乙航次"})
+    entry, msg, receipt = svc.execute_action(
+        202, "开始作业", {"request_id": "YI-WORK-2", "voyage": "乙航次"})
+    assert entry is not None, msg
+    assert receipt["confirmation"]["receipt_id"] == yi["deployment_receipt_id"]
+    assert receipt["confirmation"]["receipt_id"] != jia["deployment_receipt_id"]
+
+
+def test_lead_backfill_confirmation_links_work_and_flags_sampling():
+    """领队补报确认后，采样员的开工回执要能指回那次确认，被拒的采样要标记重办。"""
+    from app.services.station_deploy import StationDeployService
+    from app.services.sampling_record import SamplingRecordService
+    _approve_plan_and_calm_weather()
+    station_svc = StationDeployService()
+    sample_svc = SamplingRecordService()
+    _add_station(301, "S19", "待布设", "甲航次")
+    sample = _add_sample(401, "S19", "SAMP-S19", "甲航次")
+
+    # 采样员在领队补报确认之前抢跑：开工、采样都被拒，采样单标记需重办
+    entry, msg, work_early = station_svc.execute_action(
+        301, "开始作业", {"request_id": "LEAD-WORK", "voyage": "甲航次"})
+    assert entry is None and work_early["code"] == "STATION_NOT_DEPLOYED"
+    entry, msg, sample_early = sample_svc.execute_action(
+        401, "记录采样", {"request_id": "LEAD-SAMPLE", "voyage": "甲航次"})
+    assert entry is None, "没有布设凭据不能采样"
+    assert sample["需重办"] is True
+    assert sample_early["code"] == "SAMPLING_STATION_INVALID"
+
+    # 领队补报确认
+    _, _, confirmation = station_svc.execute_action(
+        301, "确认站位", {"request_id": "LEAD-CONFIRM", "voyage": "甲航次"})
+    # 采样员重送原开工请求（回执丢失），开工接续上那次确认
+    entry, msg, work = station_svc.execute_action(
+        301, "开始作业", {"request_id": "LEAD-WORK", "voyage": "甲航次"})
+    assert entry is not None, msg
+    assert work["confirmation"]["receipt_id"] == confirmation["receipt_id"]
+    assert work["接续确认"] is True
+
+    # 接下来的采样挂在该次开工作业回执上，重办标记清除
+    entry, msg, sample_ok = sample_svc.execute_action(
+        401, "记录采样", {"request_id": "LEAD-SAMPLE", "voyage": "甲航次"})
+    assert entry is not None, msg
+    assert sample_ok["work_receipt_id"] == work["receipt_id"]
+    assert sample["需重办"] is False
+
+
+def test_replayed_start_work_keeps_original_time_and_single_job():
+    """回执丢失后重送同一开工请求：不覆盖实际作业时间、不多开一次。"""
+    from app.services.station_deploy import StationDeployService
+    from app.services.station_receipts import work_receipts
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    station = _add_station(501, "S21", "待布设", "甲航次")
+    svc.execute_action(501, "确认站位", {"request_id": "C-1"})
+
+    _, _, first = svc.execute_action(501, "开始作业", {
+        "request_id": "W-1", "actual_time": "2026-11-28T06:30:00Z"})
+    original_time = station["实际作业时间"]
+
+    # 原样重送，甚至带了不同的时间，也不能改写首次记录
+    entry, msg, replay = svc.execute_action(501, "开始作业", {
+        "request_id": "W-1", "actual_time": "2026-11-28T23:59:00Z"})
+    assert entry is not None, msg
+    assert replay["receipt_id"] == first["receipt_id"]
+    assert station["实际作业时间"] == original_time
+    assert len(work_receipts(501)) == 1
+
+    # 换一个请求号再开一次则被状态机拒绝
+    entry, msg, rejected = svc.execute_action(501, "开始作业", {"request_id": "W-2"})
+    assert entry is None
+    assert rejected["code"] == "STATION_STATE_INVALID"
+    assert station["实际作业时间"] == original_time
+
+
+def test_sampling_requires_valid_station_credential():
+    """采样写入只能关联具有有效布设凭据的站位作业。"""
+    from app.services.station_deploy import StationDeployService
+    from app.services.sampling_record import SamplingRecordService
+    _approve_plan_and_calm_weather()
+    station_svc = StationDeployService()
+    sample_svc = SamplingRecordService()
+    _add_station(601, "S22", "待布设", "甲航次")
+    _add_station(602, "S22", "已跳过", "乙航次")
+
+    pending_sample = _add_sample(701, "S22", "SAMP-PENDING", "甲航次")
+    skipped_sample = _add_sample(702, "S22", "SAMP-SKIPPED", "乙航次")
+
+    entry, msg, receipt = sample_svc.execute_action(
+        701, "记录采样", {"request_id": "S-PENDING", "voyage": "甲航次"})
+    assert entry is None, "待布设站位不能采样"
+    assert pending_sample["需重办"] is True
+
+    entry, msg, receipt = sample_svc.execute_action(
+        702, "记录采样", {"request_id": "S-SKIPPED", "voyage": "乙航次"})
+    assert entry is None, "已跳过站位不能采样"
+    assert skipped_sample["需重办"] is True
+
+    # 甲航次确认并开工后，同一号站位按航次分别放行采样
+    station_svc.execute_action(601, "确认站位", {"request_id": "JIA-C", "voyage": "甲航次"})
+    entry, msg, sample = sample_svc.execute_action(
+        701, "记录采样", {"request_id": "S-PENDING", "voyage": "甲航次"})
+    assert entry is not None, msg
+    assert sample["credential_kind"] == "deployment_receipt"
+
+    _, _, work = station_svc.execute_action(
+        601, "开始作业", {"request_id": "JIA-W", "voyage": "甲航次"})
+    next_sample = _add_sample(703, "S22", "SAMP-WORKED", "甲航次")
+    entry, msg, sample = sample_svc.execute_action(
+        703, "记录采样", {"request_id": "S-WORKED", "voyage": "甲航次"})
+    assert entry is not None, msg
+    assert sample["work_receipt_id"] == work["receipt_id"]
+    assert next_sample["站位开工作业回执"] == work["receipt_id"]
+
+
+def test_station_detail_exposes_work_receipt_evidence():
+    """值班员能从站位详情核对开工回执关联的确认依据。"""
+    from app.services.station_deploy import StationDeployService
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    station = _add_station(801, "S23", "待布设", "甲航次")
+    svc.execute_action(801, "确认站位", {"request_id": "C-801", "voyage": "甲航次"})
+    svc.execute_action(801, "开始作业", {"request_id": "W-801", "voyage": "甲航次"})
+
+    detail = svc.get_entry(801)
+    assert detail["work_receipt"]["confirmation"]["receipt_id"] == station["deployment_receipt_id"]
+    assert detail["confirmation_evidence"]["receipt_id"] == station["deployment_receipt_id"]
+    assert any(r["action"] == "开始作业" and r["accepted"] for r in detail["receipts"])
+
+
+def test_concurrent_start_work_only_one_job():
+    """并发提交同一站位的不同开工请求，只能有一次真正开工。"""
+    import concurrent.futures
+    from app.services.station_deploy import StationDeployService
+    _approve_plan_and_calm_weather()
+    svc = StationDeployService()
+    _add_station(901, "S24", "待布设", "甲航次")
+    svc.execute_action(901, "确认站位", {"request_id": "C-901"})
+
+    def attempt(i: int):
+        return svc.execute_action(901, "开始作业", {
+            "request_id": f"W-{i}", "actual_time": f"2026-11-28T0{i}:00:00Z"})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        results = list(executor.map(attempt, range(6)))
+    successes = [r for r in results if r[0] is not None]
+    assert len(successes) == 1, f"只允许一次开工，实际 {len(successes)} 次"

@@ -52,6 +52,8 @@
           <td class="row-actions">
             <button v-for="action in meta.actions" :key="action" class="link" type="button"
               :data-testid="`action-${row.id}-${action}`" @click="runAction(action, row)">{{ action }}</button>
+            <button v-if="detailEnabled" class="link" type="button"
+              :data-testid="`detail-${row.id}`" @click="openDetail(row)">详情</button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -59,6 +61,81 @@
         </tr>
       </tbody>
     </table>
+
+    <p v-if="lastReceipt" class="receipt-line" data-testid="last-receipt">
+      <span>回执 {{ lastReceipt.receipt_id }}</span>
+      <span>{{ lastReceipt.code }}</span>
+      <span v-if="lastReceipt.confirmation_receipt_id">确认依据 {{ lastReceipt.confirmation_receipt_id }}</span>
+      <span v-if="lastReceipt.action === '开始作业'">
+        接续确认：{{ lastReceipt.confirmation_linked ? '是' : '否' }}
+      </span>
+    </p>
+
+    <div v-if="detailRow" class="modal-backdrop" data-testid="detail-modal">
+      <section class="modal detail-modal">
+        <header class="detail-head">
+          <h3>{{ meta.name }}详情 · {{ detailRow.id }}</h3>
+          <button class="btn ghost" type="button" data-testid="close-detail" @click="detailRow = null">关闭</button>
+        </header>
+
+        <dl class="detail-grid">
+          <template v-for="field in meta.fields" :key="field">
+            <dt>{{ field }}</dt>
+            <dd>{{ detailRow[field] ?? '—' }}</dd>
+          </template>
+          <dt>当前状态</dt>
+          <dd>{{ detailRow.status }}</dd>
+        </dl>
+
+        <template v-if="isStationDeploy">
+          <section class="evidence">
+            <h4>开工作业回执</h4>
+            <p v-if="!stationDetail?.work_receipt" class="muted">尚未开工，没有开工作业回执。</p>
+            <template v-else>
+              <p data-testid="work-receipt-id">回执号：{{ stationDetail.work_receipt.receipt_id }}</p>
+              <p>实际作业时间：{{ stationDetail.work_receipt['实际作业时间'] ?? '—' }}</p>
+              <p>接续确认：{{ stationDetail.work_receipt.confirmation_linked ? '是' : '否' }}</p>
+              <p data-testid="evidence-receipt-id">
+                确认依据：{{ stationDetail.confirmation_evidence?.receipt_id ?? '—' }}
+                <template v-if="stationDetail.confirmation_evidence">
+                  （{{ stationDetail.confirmation_evidence.created_at }} 确认，
+                  {{ stationDetail.confirmation_evidence['航次编号'] ?? '未标航次' }}）
+                </template>
+              </p>
+            </template>
+          </section>
+
+          <section class="evidence">
+            <h4>需重办的采样</h4>
+            <p v-if="!stationDetail?.sampling_to_redo?.length" class="muted">没有需重办的采样。</p>
+            <ul v-else data-testid="sampling-redo">
+              <li v-for="item in stationDetail.sampling_to_redo" :key="item.采样单">
+                采样单 {{ item.采样单 }} · {{ item.样品编号 }} · {{ item.原因 }}
+              </li>
+            </ul>
+          </section>
+        </template>
+
+        <section class="evidence">
+          <h4>动作回执</h4>
+          <p v-if="!stationDetail?.receipts?.length" class="muted">暂无回执。</p>
+          <table v-else class="data-table">
+            <thead>
+              <tr><th>回执号</th><th>动作</th><th>结果</th><th>说明</th><th>时间</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in stationDetail?.receipts ?? []" :key="item.receipt_id">
+                <td>{{ item.receipt_id }}</td>
+                <td>{{ item.action }}</td>
+                <td>{{ item.accepted ? '受理' : '拒绝' }}（{{ item.code }}）</td>
+                <td>{{ item.message }}</td>
+                <td>{{ item.created_at }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+      </section>
+    </div>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -85,8 +162,15 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { createEntry, downloadEntries, listEntries, moduleMeta, runAction as applyAction } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import {
+  createEntry,
+  downloadEntries,
+  fetchEntryDetail,
+  listEntries,
+  moduleMeta,
+  runAction as applyAction,
+} from '@/api/backend-service'
+import type { EntryDetail, EntryRow, Receipt } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -98,6 +182,11 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const lastReceipt = ref<Receipt | null>(null)
+const detailRow = ref<EntryRow | null>(null)
+const stationDetail = ref<EntryDetail | null>(null)
+const detailEnabled = true
+const isStationDeploy = computed(() => meta.key === 'station_deploy')
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -135,10 +224,27 @@ async function submitCreate() {
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
-    const r = await applyAction(meta.key, Number(row.id), action)
+    const r = await applyAction(meta.key, Number(row.id), action, {
+      // 一次点击 = 一个稳定请求号；网络重试时沿用同一个号，服务端据此保持幂等。
+      requestId: `${meta.key}-${row.id}-${action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      voyage: String(row['航次编号'] ?? ''),
+      actualTime: action === '开始作业' ? new Date().toISOString() : undefined,
+    })
+    lastReceipt.value = r.receipt ?? null
     if (!r.ok) throw new Error(r.message)
     await reload()
+    if (detailRow.value && Number(detailRow.value.id) === Number(row.id)) await openDetail(row)
   } catch (e) { errorMessage.value = e instanceof Error ? e.message : '操作失败' }
+}
+
+async function openDetail(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    detailRow.value = row
+    stationDetail.value = await fetchEntryDetail(meta.key, Number(row.id))
+  } catch (e) {
+    errorMessage.value = e instanceof Error ? e.message : '详情读取失败'
+  }
 }
 
 async function reload() {
@@ -158,4 +264,14 @@ onMounted(reload)
 .create-field { display:flex; flex-direction:column; gap:4px; margin-bottom:12px; }
 .create-field span { font-size:13px; color:var(--text-secondary,#4a5568); }
 .create-field input { padding:6px 8px; border:1px solid var(--border-color,#e2e8f0); border-radius:4px; font-size:13px; }
+.receipt-line { display:flex; gap:14px; flex-wrap:wrap; margin:0 0 10px; padding:8px 10px; background:#f1f5f9; border:1px solid #e2e8f0; border-radius:6px; font-size:12px; color:#334155; }
+.detail-modal { width:min(760px,100%); }
+.detail-head { display:flex; justify-content:space-between; align-items:center; }
+.detail-grid { display:grid; grid-template-columns:140px 1fr; gap:6px 12px; margin:12px 0; }
+.detail-grid dt { color:var(--muted); font-size:12px; }
+.detail-grid dd { margin:0; font-size:13px; }
+.evidence { border-top:1px solid var(--border); padding-top:10px; margin-top:10px; }
+.evidence h4 { margin:0 0 8px; font-size:14px; }
+.evidence p { margin:4px 0; font-size:13px; }
+.muted { color:var(--muted); }
 </style>

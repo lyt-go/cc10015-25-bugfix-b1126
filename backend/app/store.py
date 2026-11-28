@@ -11,6 +11,9 @@ from typing import Any
 
 from app.seed import SEED_ROWS
 
+# 仅内部使用的台账，不参与模块清单/运营概览统计。
+INTERNAL_MODULES = {"operation_receipt"}
+
 
 class Store:
     def __init__(self) -> None:
@@ -23,6 +26,8 @@ class Store:
         # 重试配置
         self._retry_max: int = 3
         self._retry_delay: float = 0.01
+        # 业务序号：用于判断“确认 -> 开工 -> 采样”的先后，避免同一秒内时间戳无法排序。
+        self._sequence: int = 0
         self._seed()
 
     def _seed(self) -> None:
@@ -31,6 +36,19 @@ class Store:
         }
         self._idempotent_keys.clear()
         self._rollback_log.clear()
+        with getattr(self, "_global_lock", threading.Lock()):
+            self._sequence = 0
+
+    def next_sequence(self) -> int:
+        """分配严格递增的业务序号，用作跨模块状态流转的先后依据。"""
+        with self._global_lock:
+            self._sequence += 1
+            return self._sequence
+
+    def peek_sequence(self) -> int:
+        """查看下一个将要分配的序号（不消耗）。"""
+        with self._global_lock:
+            return self._sequence + 1
 
     def reset(self) -> None:
         """重置所有数据回到初始种子状态。"""
@@ -44,7 +62,7 @@ class Store:
             return self._locks[key]
 
     def module_names(self) -> list[str]:
-        return sorted(self._tables)
+        return sorted(name for name in self._tables if name not in INTERNAL_MODULES)
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
@@ -73,6 +91,24 @@ class Store:
             entry_copy = dict(entry)
             rows.append(entry_copy)
             return entry_copy
+
+    def append_row(self, module: str, values: dict[str, Any]) -> dict[str, Any]:
+        """在模块内追加一行并自动分配自增主键（同一把锁内完成，避免并发重号）。"""
+        lock = self._get_lock(f"{module}:append")
+        with lock:
+            rows = self.rows(module)
+            entry = {"id": max((int(r.get("id", 0)) for r in rows), default=0) + 1}
+            entry.update(values)
+            rows.append(entry)
+            return entry
+
+    def entry_lock(self, module: str, entry_id: int) -> threading.Lock:
+        """返回单条记录的操作锁，用于把“校验 + 写入”放在同一个临界区。"""
+        return self._get_lock(f"{module}:{entry_id}")
+
+    def named_lock(self, name: str) -> threading.Lock:
+        """按业务名取锁，允许跨模块把同一业务对象（如站位编号）的操作串行化。"""
+        return self._get_lock(name)
 
     def is_idempotent(self, key: str) -> bool:
         """检查幂等键是否已存在（不写入）。"""

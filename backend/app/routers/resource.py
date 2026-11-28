@@ -213,5 +213,34 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
-    return ActionResult(ok=entry is not None, message=message, entry=entry)
+    context = {
+        "request_id": payload.request_id,
+        "voyage": payload.voyage,
+        "actual_time": payload.actual_time,
+        "remark": payload.remark,
+    }
+    entry, message, receipt = service.execute_action(
+        entry_id, payload.action.strip(), context)
+    failed = entry is None
+    return ActionResult(
+        ok=not failed,
+        message=message,
+        entry=entry,
+        receipt=receipt,
+        code=None if not failed else (receipt or {}).get("code"),
+        detail=None if not failed else receipt,
+    )
+
+
+@router.get("/{module}/{entry_id}/receipts")
+def list_receipts(module: str, entry_id: int) -> dict[str, Any]:
+    """查看单条记录的动作回执（站位详情用它核对开工回执关联的确认依据）。"""
+    service = require_service(module)
+    entry = service.get_entry(entry_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+    receipts = entry.get("receipts")
+    if receipts is None:
+        from app.services import station_receipts
+        receipts = station_receipts.all_receipts_for_display(entry_id)
+    return {"entry_id": entry_id, "receipts": receipts}

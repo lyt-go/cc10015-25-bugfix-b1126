@@ -74,8 +74,13 @@ npm run dev
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
 - 每个模块仍保留独立`backend/app/services/<模块>.py`；纯前端保留
   `frontend/src/domain/<模块>.ts`，用于承载真实业务差异并维持36题位容量。
-- 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
+- 列表接口统一返回 `{ items, total, page, size }`，动作接口返回
+  `{ ok, message, entry, receipt, code }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 站位作业链：`待布设 -> 已布设 -> 已作业`，`已跳过` 不能开工。确认、开工、采样都会
+  在 `operation_receipt` 台账生成回执；开工回执必须引用**同一条站位记录、同一航次**、
+  且先于开工的布设凭据。动作请求可带 `request_id`（回执丢失后原样重送即幂等）、
+  `voyage`（同号站位跨航次区分）和 `actual_time`（实际作业时间只记首次）。
 
 领域：应用开发
 子方向：服务端开发
